@@ -94,7 +94,7 @@ jobs:
 
   build-macos:
     name: Native - macOS (universal)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
     steps:
       - uses: actions/checkout@v4
@@ -199,7 +199,7 @@ jobs:
 
   build-ios:
     name: Native - iOS + visionOS + visionOS Simulator
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios' }}
     steps:
       - uses: actions/checkout@v4
@@ -320,7 +320,7 @@ jobs:
   test-macos:
     name: Test - macOS
     needs: build-macos
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
     steps:
       - uses: actions/checkout@v4
