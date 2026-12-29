@@ -684,6 +684,9 @@ extern "C" {
 		size_t duplicatePeers;
 		size_t maximumPacketSize;
 		size_t maximumWaitingData;
+		size_t peersInUse;
+		uint32_t sendScanTime;
+		int sendScanNeeded;
 	} ENetHost;
 
 /*
@@ -2033,6 +2036,14 @@ extern "C" {
 		return commandSizes[commandNumber & ENET_PROTOCOL_COMMAND_MASK];
 	}
 
+	/* No peer at or above peersInUse has a connection, so a scan ends there */
+	static void enet_host_use_peer(ENetHost* host, ENetPeer* peer) {
+		size_t used = (size_t)(peer - host->peers) + 1;
+
+		if (host->peersInUse < used)
+			host->peersInUse = used;
+	}
+
 	static void enet_protocol_change_state(ENetHost* host, ENetPeer* peer, ENetPeerState state) {
 		if (state == ENET_PEER_STATE_CONNECTED || state == ENET_PEER_STATE_DISCONNECT_LATER)
 			enet_peer_on_connect(peer);
@@ -2314,6 +2325,7 @@ extern "C" {
 
 		peer->channelCount = channelCount;
 		peer->state = ENET_PEER_STATE_ACKNOWLEDGING_CONNECT;
+		enet_host_use_peer(host, peer);
 		peer->connectID = command->connect.connectID;
 		peer->address = host->receivedAddress;
 		peer->outgoingPeerID = ENET_NET_TO_HOST_16(command->connect.outgoingPeerID);
@@ -2964,6 +2976,10 @@ extern "C" {
 
 			command->header.reliableSequenceNumber = ENET_NET_TO_HOST_16(command->header.reliableSequenceNumber);
 
+			/* Everything else may change what a peer is allowed to send, an acknowledgement for example opens its window */
+			if (commandNumber != ENET_PROTOCOL_COMMAND_SEND_UNRELIABLE && commandNumber != ENET_PROTOCOL_COMMAND_SEND_UNSEQUENCED && commandNumber != ENET_PROTOCOL_COMMAND_SEND_UNRELIABLE_FRAGMENT)
+				host->sendScanNeeded = 1;
+
 			switch (commandNumber) {
 				case ENET_PROTOCOL_COMMAND_ACKNOWLEDGE:
 					if (enet_protocol_handle_acknowledge(host, event, peer, command))
@@ -3386,10 +3402,16 @@ extern "C" {
 		int sentLength = 0;
 		ENetList sentUnreliableCommands;
 
+		/* Pings and timeouts depend on serviceTime alone, so within one millisecond only new commands give a scan something to do */
+		if (!host->sendScanNeeded && host->sendScanTime == host->serviceTime)
+			return 0;
+
+		host->sendScanNeeded = 1;
+
 		enet_list_clear(&sentUnreliableCommands);
 
 		for (int sendPass = 0, continueSending = 0; sendPass <= continueSending; ++sendPass) {
-			for (ENetPeer* currentPeer = host->peers; currentPeer < &host->peers[host->peerCount]; ++currentPeer) {
+			for (ENetPeer* currentPeer = host->peers; currentPeer < &host->peers[host->peersInUse]; ++currentPeer) {
 				if (currentPeer->state == ENET_PEER_STATE_DISCONNECTED || currentPeer->state == ENET_PEER_STATE_ZOMBIE || (sendPass > 0 && !currentPeer->continueSending))
 					continue;
 
@@ -3464,6 +3486,11 @@ extern "C" {
 				if (currentPeer->continueSending)
 					continueSending = sendPass + 1;
 			}
+		}
+
+		if (checkForTimeouts) {
+			host->sendScanTime = host->serviceTime;
+			host->sendScanNeeded = 0;
 		}
 
 		return 0;
@@ -3880,6 +3907,10 @@ extern "C" {
 
 		peer->outgoingPeerID = ENET_PROTOCOL_MAXIMUM_PEER_ID;
 		peer->state = ENET_PEER_STATE_DISCONNECTED;
+
+		while (peer->host->peersInUse > 0 && peer->host->peers[peer->host->peersInUse - 1].state == ENET_PEER_STATE_DISCONNECTED)
+			--peer->host->peersInUse;
+
 		peer->incomingBandwidth = 0;
 		peer->outgoingBandwidth = 0;
 		peer->incomingBandwidthThrottleEpoch = 0;
@@ -4032,6 +4063,8 @@ extern "C" {
 
 		enet_list_insert(enet_list_end(&peer->acknowledgements), acknowledgement);
 
+		peer->host->sendScanNeeded = 1;
+
 		return acknowledgement;
 	}
 
@@ -4091,6 +4124,8 @@ extern "C" {
 			enet_list_insert(enet_list_end(&peer->outgoingSendReliableCommands), outgoingCommand);
 		else
 			enet_list_insert(enet_list_end(&peer->outgoingCommands), outgoingCommand);
+
+		peer->host->sendScanNeeded = 1;
 	}
 
 	ENetOutgoingCommand* enet_peer_queue_outgoing_command(ENetPeer* peer, const ENetProtocol* command, ENetPacket* packet, uint32_t offset, uint16_t length) {
@@ -4478,6 +4513,9 @@ extern "C" {
 		host->totalReceivedData = 0;
 		host->totalReceivedPackets = 0;
 		host->totalQueued = 0;
+		host->peersInUse = 0;
+		host->sendScanTime = 0;
+		host->sendScanNeeded = 1;
 		host->connectedPeers = 0;
 		host->bandwidthLimitedPeers = 0;
 		host->duplicatePeers = ENET_PROTOCOL_MAXIMUM_PEER_ID;
@@ -4552,6 +4590,7 @@ extern "C" {
 
 		currentPeer->channelCount = channelCount;
 		currentPeer->state = ENET_PEER_STATE_CONNECTING;
+		enet_host_use_peer(host, currentPeer);
 		currentPeer->address = *address;
 		currentPeer->connectID = ++host->randomSeed;
 
