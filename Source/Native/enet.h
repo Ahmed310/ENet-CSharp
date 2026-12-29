@@ -4392,6 +4392,12 @@ extern "C" {
 =======================================================================
 */
 
+	/* macOS and iOS refuse a size above their limit instead of cutting it: half of it, until one is taken */
+	static void enet_host_set_buffer_size(ENetSocket socket, ENetSocketOption option, int size) {
+		while (enet_socket_set_option(socket, option, size) != 0 && size > ENET_HOST_BUFFER_SIZE_MIN)
+			size /= 2;
+	}
+
 	ENetHost* enet_host_create(const ENetAddress* address, size_t peerCount, size_t channelLimit, uint32_t incomingBandwidth, uint32_t outgoingBandwidth, int bufferSize) {
 		ENetHost* host;
 		ENetPeer* currentPeer;
@@ -4438,8 +4444,8 @@ extern "C" {
 
 		enet_socket_set_option(host->socket, ENET_SOCKOPT_NONBLOCK, 1);
 		enet_socket_set_option(host->socket, ENET_SOCKOPT_BROADCAST, 1);
-		enet_socket_set_option(host->socket, ENET_SOCKOPT_RCVBUF, bufferSize);
-		enet_socket_set_option(host->socket, ENET_SOCKOPT_SNDBUF, bufferSize);
+		enet_host_set_buffer_size(host->socket, ENET_SOCKOPT_RCVBUF, bufferSize);
+		enet_host_set_buffer_size(host->socket, ENET_SOCKOPT_SNDBUF, bufferSize);
 
 		if (address != NULL && enet_socket_get_address(host->socket, &host->address) < 0)
 			host->address = *address;
