@@ -396,7 +396,6 @@ jobs:
       - build-csharp
       - test-linux
       - test-windows
-      - test-macos
       - test-linux-nopool
       - sanitize-linux
     runs-on: ubuntu-latest
@@ -423,16 +422,15 @@ jobs:
       - name: Download native artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: '{enet-windows-x64,enet-linux-x64}'
           path: artifacts/
 
       - name: Stage native runtimes
         run: |
           mkdir -p Source/Managed/runtimes/win-x64/native
           mkdir -p Source/Managed/runtimes/linux-x64/native
-          mkdir -p Source/Managed/runtimes/osx/native
           cp artifacts/enet-windows-x64/enet.dll        Source/Managed/runtimes/win-x64/native/
           cp artifacts/enet-linux-x64/libenet.so        Source/Managed/runtimes/linux-x64/native/
-          cp artifacts/enet-macos-universal/libenet.dylib Source/Managed/runtimes/osx/native/
           find Source/Managed/runtimes -type f | xargs ls -lh
 
       - name: Pack
