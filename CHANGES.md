@@ -1,3 +1,9 @@
+ENet-CSharp-FigNet 2.7.2
+--------
+
+- A host may ask for socket buffers of up to 16 MB (`ENET_HOST_BUFFER_SIZE_MAX`), before every size was cut to 1 MB without a word. A server that sends a tick at once to hundreds of peers filled the send buffer and lost packets while its processor was idle (FigNetServer#753). The default, 256 KB, is unchanged, and so is every host that asks for 1 MB or less. The system has the last word: Linux doubles the number and cuts it to `net.core.wmem_max` and `net.core.rmem_max`.
+- Version bumped to 2.7.2 in lockstep (`ENET_VERSION`, managed `Library.version`, package, assembly and file versions); no wire-protocol change, interoperable with 2.7.x, 2.6.x and 2.5.3 peers.
+
 ENet-CSharp-FigNet 2.7.1
 --------
 
