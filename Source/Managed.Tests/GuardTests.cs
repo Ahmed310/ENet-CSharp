@@ -1,4 +1,7 @@
 using System;
+using System.Runtime.InteropServices;
+using System.Reflection;
+using System.Net.Sockets;
 using Xunit;
 
 namespace ENet.Tests {
@@ -34,9 +37,26 @@ namespace ENet.Tests {
 
 		[Fact]
 		public void Version_IsLockstepped() {
-			// 2.7.1 on both sides; the fixture's successful Initialize() already proved the
+			// 2.7.2 on both sides; the fixture's successful Initialize() already proved the
 			// native library agrees (a mismatch throws "Incompatible version")
-			Assert.Equal((2u << 16) | (7u << 8) | 1u, Library.version);
+			Assert.Equal((2u << 16) | (7u << 8) | 2u, Library.version);
+		}
+
+		[WindowsTheory]
+		[InlineData(0, 256 * 1024)]
+		[InlineData(1024 * 1024, 1024 * 1024)]
+		[InlineData(8 * 1024 * 1024, 8 * 1024 * 1024)]
+		[InlineData(64 * 1024 * 1024, 16 * 1024 * 1024)]
+		public void HostCreate_AsksForTheBufferSizeItWasGiven(int asked, int expected) {
+			using Host host = new Host();
+			host.Create(null, 1, 1, 0, 0, asked);
+
+			// The socket is the first field of the native host
+			IntPtr nativeHost = (IntPtr)typeof(Host).GetProperty("NativeData", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(host);
+			using Socket socket = new Socket(new SafeSocketHandle(Marshal.ReadIntPtr(nativeHost), ownsHandle: false));
+
+			Assert.Equal(expected, socket.SendBufferSize);
+			Assert.Equal(expected, socket.ReceiveBufferSize);
 		}
 
 		[Fact]
@@ -77,6 +97,14 @@ namespace ENet.Tests {
 
 			Assert.Equal(0u, statistics.ThreadRetained);
 			Assert.Equal(0u, statistics.Orphaned);
+		}
+	}
+
+	/// <summary>Linux and macOS cut or refuse a buffer size by a limit of the machine; only Windows shows what the library asked for.</summary>
+	internal sealed class WindowsTheoryAttribute : TheoryAttribute {
+		public WindowsTheoryAttribute() {
+			if (!OperatingSystem.IsWindows())
+				Skip = "Only Windows shows the buffer size the library asked for";
 		}
 	}
 }

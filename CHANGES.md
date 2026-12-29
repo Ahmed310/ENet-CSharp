@@ -1,3 +1,12 @@
+ENet-CSharp-FigNet 2.7.2
+--------
+
+- A host may ask for socket buffers of up to 16 MB (`ENET_HOST_BUFFER_SIZE_MAX`), before every size was cut to 1 MB without a word. A server that sends a tick at once to hundreds of peers filled the send buffer and lost packets while its processor was 25 % busy (FigNetServer#753). ENet still asks for 256 KB when no size is given, and nothing changes for a host that asks for 1 MB or less. A host that asked for more gets it now, for sending and for receiving, so the system may use more memory for it under load. The system has the last word: Linux cuts the number to `net.core.wmem_max` and `net.core.rmem_max` and then doubles it; where the system refuses a size, ENet asks for half of it until one is taken.
+- A host walks its peers only when something was queued or received that can give it something to send, and once per millisecond for pings and timeouts, and only up to the highest peer in use. Before, every service call walked all places twice: with room for 4,095 peers that was most of the processor time of a server thread (FigNetServer#756). Nothing changes on the wire or in the interface.
+- The Linux library is built on Debian 12 and checked to need nothing newer than glibc 2.36. Built on `ubuntu-latest` it needed glibc 2.42 and did not start in the FigNet server image.
+- **The NuGet package has no macOS library in this version**, only Windows (x64) and Linux (x64): GitHub had no free Mac machine to build it. On a Mac stay on 2.7.1, or build `libenet.dylib` from this tag. `Library.Initialize()` needs a library of the same version. The libraries for iOS and Android were never in the package and are built as before.
+- Version bumped to 2.7.2 in lockstep (`ENET_VERSION`, managed `Library.version`, package, assembly and file versions); no wire-protocol change, interoperable with 2.7.x, 2.6.x and 2.5.3 peers.
+
 ENet-CSharp-FigNet 2.7.1
 --------
 

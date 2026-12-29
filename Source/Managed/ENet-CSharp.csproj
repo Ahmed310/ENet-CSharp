@@ -7,9 +7,9 @@
     <RootNamespace>ENet</RootNamespace>
     <LangVersion>9</LangVersion>
 
-    <Version>2.7.1</Version>
-    <AssemblyVersion>2.7.1.0</AssemblyVersion>
-    <FileVersion>2.7.1.0</FileVersion>
+    <Version>2.7.2</Version>
+    <AssemblyVersion>2.7.2.0</AssemblyVersion>
+    <FileVersion>2.7.2.0</FileVersion>
 
     <PackageId>ENet-CSharp-FigNet</PackageId>
     <Authors>Stanislav Denisov, Ahmed310</Authors>
@@ -48,7 +48,7 @@
   <Target Name="EnsureNativePayload" BeforeTargets="GenerateNuspec" Condition="'$(NoNativeCheck)' != 'true'">
     <Error Condition="!Exists('$(NativeRuntimesDir)\win-x64\native\enet.dll')" Text="Missing win-x64 native library for pack: $(NativeRuntimesDir)\win-x64\native\enet.dll" />
     <Error Condition="!Exists('$(NativeRuntimesDir)\linux-x64\native\libenet.so')" Text="Missing linux-x64 native library for pack: $(NativeRuntimesDir)\linux-x64\native\libenet.so" />
-    <Error Condition="!Exists('$(NativeRuntimesDir)\osx\native\libenet.dylib')" Text="Missing osx universal native library for pack: $(NativeRuntimesDir)\osx\native\libenet.dylib" />
+    <Warning Condition="!Exists('$(NativeRuntimesDir)\osx\native\libenet.dylib')" Text="This package has no macOS library: $(NativeRuntimesDir)\osx\native\libenet.dylib" />
   </Target>
 
 </Project>
