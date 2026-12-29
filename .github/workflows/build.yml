@@ -26,12 +26,15 @@ jobs:
   build-linux:
     name: Native - Linux (x64)
     runs-on: ubuntu-latest
+    # A fixed, older Linux: a library built on ubuntu-latest needs the C library of that day and does not start on servers
+    # that are older (2.7.2 needed glibc 2.42, the FigNet image has 2.39)
+    container: debian:12
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux' }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install CMake
-        run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+        run: apt-get update && apt-get install -y cmake build-essential
 
       - name: Configure and build
         run: |
@@ -45,6 +48,13 @@ jobs:
           echo "=== Linux outputs ==="
           find build-linux -type f | sort
           test -n "$(find build-linux -name "*.so" -print -quit)"
+
+      - name: Starts with glibc 2.36
+        shell: bash
+        run: |
+          need=$(objdump -T build-linux/libenet.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "needs $need"
+          [ "$(printf '%s\nGLIBC_2.36\n' "$need" | sort -V | tail -1)" = GLIBC_2.36 ]
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
