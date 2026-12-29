@@ -64,6 +64,82 @@ namespace ENet.Tests {
 			Assert.InRange(dead.ElapsedMilliseconds, 200, 5000);
 		}
 
+		/// <summary>
+		/// Service waits up to its timeout for something to arrive. What was queued before must leave at the start of that wait
+		/// and not after it, also when the last walk was in the same millisecond. Every wait here is far longer than allowed.
+		/// </summary>
+		private const uint LongWait = 1500;
+
+		[Fact]
+		public void WhatIsQueuedRightAfterAWalk_LeavesBeforeTheNextWait() {
+			using LoopbackPair pair = new LoopbackPair();
+			pair.ServerToClient.PingInterval(60000);
+			pair.ClientToServer.PingInterval(60000);
+			pair.PumpFor(50);
+
+			for (int i = 0; i < 40; i++) {
+				LoopbackPair.DrainHost(pair.Client, null);
+				while (pair.Client.Service(0, out Event left) > 0)
+					if (left.Type == EventType.Receive)
+						left.Packet.Dispose();
+
+				Packet packet = default;
+				packet.Create(new byte[20], 20, PacketFlags.None);
+				Assert.True(pair.ClientToServer.Send(0, ref packet));
+				long took = ArrivesWhileClientWaits(pair, EventType.Receive);
+				Assert.True(took < 500, $"packet {i} left after {took} ms");
+			}
+		}
+
+		[Fact]
+		public void ALateDisconnect_LeavesRightAfterTheLastPacket() {
+			using LoopbackPair pair = new LoopbackPair();
+			pair.ServerToClient.PingInterval(60000);
+			pair.ClientToServer.PingInterval(60000);
+			pair.PumpFor(50);
+
+			Packet packet = default;
+			packet.Create(new byte[20], 20, PacketFlags.None);
+			Assert.True(pair.ClientToServer.Send(0, ref packet));
+			pair.ClientToServer.DisconnectLater(0);
+			long took = ArrivesWhileClientWaits(pair, EventType.Disconnect);
+
+			Assert.True(took < 500, $"the goodbye left after {took} ms");
+		}
+
+		/// <summary>The client makes one long Service call while the server, on another thread, waits for the event.</summary>
+		private static long ArrivesWhileClientWaits(LoopbackPair pair, EventType wanted) {
+			long arrived = long.MaxValue;
+			Stopwatch time = Stopwatch.StartNew();
+			System.Threading.Thread server = new System.Threading.Thread(() => {
+				while (time.ElapsedMilliseconds < LongWait + 3000) {
+					if (pair.Server.Service(1, out Event e) <= 0)
+						continue;
+
+					if (e.Type == EventType.Receive)
+						e.Packet.Dispose();
+
+					if (e.Type == wanted) {
+						System.Threading.Interlocked.Exchange(ref arrived, time.ElapsedMilliseconds);
+						// Wakes the client, so that a good run does not wait for the whole timeout
+						Packet wake = default;
+						wake.Create(new byte[1], 1, PacketFlags.None);
+						if (wanted == EventType.Receive)
+							pair.ServerToClient.Send(0, ref wake);
+						else
+							wake.Dispose();
+						pair.Server.Flush();
+						return;
+					}
+				}
+			});
+			server.Start();
+			if (pair.Client.Service((int)LongWait, out Event got) > 0 && got.Type == EventType.Receive)
+				got.Packet.Dispose();
+			server.Join();
+			return System.Threading.Interlocked.Read(ref arrived);
+		}
+
 		[Fact]
 		public void PeersComeAndGo_AndEveryoneStillGetsItsPacket() {
 			using Host server = new Host();
@@ -82,7 +158,9 @@ namespace ENet.Tests {
 					while (server.Service(0, out Event e) > 0) {
 						if (e.Type == EventType.Connect)
 							peers[(int)e.Data] = e.Peer;
-						else if (e.Type == EventType.Disconnect || e.Type == EventType.Timeout)
+						else if (e.Type == EventType.Timeout)
+							Assert.Fail("a peer timed out instead of leaving");
+						else if (e.Type == EventType.Disconnect)
 							foreach (int key in peers.Where(p => p.Value.ID == e.Peer.ID).Select(p => p.Key).ToArray())
 								peers.Remove(key);
 						else if (e.Type == EventType.Receive)

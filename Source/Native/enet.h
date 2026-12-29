@@ -2051,6 +2051,7 @@ extern "C" {
 			enet_peer_on_disconnect(peer);
 
 		peer->state = state;
+		host->sendScanNeeded = 1;
 	}
 
 	static void enet_protocol_dispatch_state(ENetHost* host, ENetPeer* peer, ENetPeerState state) {
@@ -3406,7 +3407,8 @@ extern "C" {
 		if (!host->sendScanNeeded && host->sendScanTime == host->serviceTime)
 			return 0;
 
-		host->sendScanNeeded = 1;
+		/* What is queued from here on, by the scan itself or by a callback, sets it again */
+		host->sendScanNeeded = 0;
 
 		enet_list_clear(&sentUnreliableCommands);
 
@@ -3429,10 +3431,13 @@ extern "C" {
 					enet_protocol_send_acknowledgements(host, currentPeer);
 
 				if (checkForTimeouts != 0 && !enet_list_empty(&currentPeer->sentReliableCommands) && ENET_TIME_GREATER_EQUAL(host->serviceTime, currentPeer->nextTimeout) && enet_protocol_check_timeouts(host, currentPeer, event) == 1) {
-					if (event != NULL && event->type != ENET_EVENT_TYPE_NONE)
+					if (event != NULL && event->type != ENET_EVENT_TYPE_NONE) {
+						host->sendScanNeeded = 1;
+
 						return 1;
-					else
+					} else {
 						goto nextPeer;
+					}
 				}
 
 				if (((enet_list_empty(&currentPeer->outgoingCommands) && enet_list_empty(&currentPeer->outgoingSendReliableCommands)) || enet_protocol_check_outgoing_commands(host, currentPeer, &sentUnreliableCommands)) && enet_list_empty(&currentPeer->sentReliableCommands) && ENET_TIME_DIFFERENCE(host->serviceTime, currentPeer->lastReceiveTime) >= currentPeer->pingInterval && currentPeer->mtu - host->packetSize >= sizeof(ENetProtocolPing)) {
@@ -3474,8 +3479,11 @@ extern "C" {
 
 				enet_protocol_remove_sent_unreliable_commands(currentPeer, &sentUnreliableCommands);
 
-				if (sentLength < 0)
+				if (sentLength < 0) {
+					host->sendScanNeeded = 1;
+
 					return -1;
+				}
 
 				host->totalSentData += sentLength;
 				currentPeer->totalDataSent += sentLength;
@@ -3488,10 +3496,10 @@ extern "C" {
 			}
 		}
 
-		if (checkForTimeouts) {
+		if (checkForTimeouts)
 			host->sendScanTime = host->serviceTime;
-			host->sendScanNeeded = 0;
-		}
+		else
+			host->sendScanNeeded = 1;
 
 		return 0;
 	}
@@ -3965,18 +3973,21 @@ extern "C" {
 
 		command.header.command = ENET_PROTOCOL_COMMAND_PING | ENET_PROTOCOL_COMMAND_FLAG_ACKNOWLEDGE;
 		command.header.channelID = 0xFF;
+		peer->host->sendScanNeeded = 1;
 
 		enet_peer_queue_outgoing_command(peer, &command, NULL, 0, 0);
 	}
 
 	void enet_peer_ping_interval(ENetPeer* peer, uint32_t pingInterval) {
 		peer->pingInterval = pingInterval ? pingInterval : ENET_PEER_PING_INTERVAL;
+		peer->host->sendScanNeeded = 1;
 	}
 
 	void enet_peer_timeout(ENetPeer* peer, uint32_t timeoutLimit, uint32_t timeoutMinimum, uint32_t timeoutMaximum) {
 		peer->timeoutLimit = timeoutLimit ? timeoutLimit : ENET_PEER_TIMEOUT_LIMIT;
 		peer->timeoutMinimum = timeoutMinimum ? timeoutMinimum : ENET_PEER_TIMEOUT_MINIMUM;
 		peer->timeoutMaximum = timeoutMaximum ? timeoutMaximum : ENET_PEER_TIMEOUT_MAXIMUM;
+		peer->host->sendScanNeeded = 1;
 	}
 
 	void enet_peer_disconnect_now(ENetPeer* peer, uint32_t data) {
