@@ -1,8 +1,8 @@
 ENet-CSharp-FigNet 2.7.3
 --------
 
-- The packet throttle drops its share of the unreliable packets and not the rest of the queue. When it dropped an unsequenced packet it also dropped every unsequenced packet queued directly behind it, on any channel, also one that asked to be unthrottled: all of them carry the sequence numbers 0 and 0, which the loop took for fragments of the same packet. A server that sends several packets a tick to one player lost far more than the throttle said (45 % arrived at a throttle of 75 %, FigNetServer#784). A dropped packet still takes all its own fragments with it.
-- Nothing changes for reliable and sequenced packets, on the wire or in the interface. A peer on a slow line gets more unreliable packets than before at the same throttle, as many as the throttle always promised.
+- The packet throttle drops about its share of the unreliable packets and not the rest of the queue. When it dropped a packet it also dropped every packet queued directly behind it that carried the same two sequence numbers, which the loop took for fragments of the same packet. All unsequenced packets carry 0 and 0, on every channel, also the ones that ask to be unthrottled, so a server that sends several packets a tick to one player lost far more than the throttle said: in a test with bursts of eight packets 45 % arrived at a throttle of 75 % (found with FigNetServer#766, noted in FigNetServer#784). Sequenced packets on two channels could meet the same way, and which of them the throttle drops can differ from before. A dropped packet still takes all its own fragments with it.
+- Nothing changes for reliable packets, on the wire or in the interface. How the throttle counts is as before: at 75 % it lets 25 of 32 packets through. A peer on a line that is too slow gets more unreliable packets than before at the same throttle.
 - The NuGet package has no macOS library, as 2.7.2.
 - Version bumped to 2.7.3 in lockstep (`ENET_VERSION`, managed `Library.version`, package, assembly and file versions); no wire-protocol change, interoperable with 2.7.x, 2.6.x and 2.5.3 peers.
 
