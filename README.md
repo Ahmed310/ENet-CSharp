@@ -46,7 +46,7 @@ This fork is published to nuget.org as [`ENet-CSharp-FigNet`](https://www.nuget.
 dotnet add package ENet-CSharp-FigNet
 ```
 
-The package contains the managed assembly plus native libraries for Windows (x64), Linux (x64), and macOS (universal arm64 + x86_64; not in 2.7.2, see `CHANGES.md`). The assembly is still `ENet-CSharp.dll` and the namespace is still `ENet`, so switching from the original `ENet-CSharp` package needs no code changes - only the `PackageReference` id.
+The package contains the managed assembly plus native libraries for Windows (x64), Linux (x64), and macOS (universal arm64 + x86_64; not in 2.7.2 and 2.7.3, see `CHANGES.md`). The assembly is still `ENet-CSharp.dll` and the namespace is still `ENet`, so switching from the original `ENet-CSharp` package needs no code changes - only the `PackageReference` id.
 
 Android, iOS, and visionOS native libraries are built by CI and published as workflow artifacts (`enet-all-platforms`) for manual placement in Unity projects.
 
