@@ -743,6 +743,34 @@ namespace ENet {
 			Native.enet_host_channel_limit(nativeHost, (IntPtr)channelLimit);
 		}
 
+		/// <summary>
+		/// Lets up to this many datagrams for one peer leave with one system call (Linux 4.18 and newer, at most 32). Returns what
+		/// the host uses from now on: 1 where the system cannot do it. Off (1) until it is called. Receivers need no change.
+		/// </summary>
+		public uint SetSendGroup(uint number) {
+			ThrowIfNotCreated();
+
+			return Native.enet_host_set_send_group(nativeHost, number);
+		}
+
+		/// <summary>How many times two or more datagrams left with one system call.</summary>
+		public uint GroupsSent {
+			get {
+				ThrowIfNotCreated();
+
+				return Native.enet_host_get_groups_sent(nativeHost);
+			}
+		}
+
+		/// <summary>Datagrams that a host with a send group could not hand to the system, because its send buffer stayed full.</summary>
+		public uint PacketsUnsent {
+			get {
+				ThrowIfNotCreated();
+
+				return Native.enet_host_get_packets_unsent(nativeHost);
+			}
+		}
+
 		public void SetMaxDuplicatePeers(ushort number) {
 			ThrowIfNotCreated();
 
@@ -1284,6 +1312,15 @@ namespace ENet {
 
 		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
 		internal static extern uint enet_host_get_packets_sent(IntPtr host);
+
+		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
+		internal static extern uint enet_host_get_groups_sent(IntPtr host);
+
+		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
+		internal static extern uint enet_host_get_packets_unsent(IntPtr host);
+
+		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
+		internal static extern uint enet_host_set_send_group(IntPtr host, uint number);
 
 		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
 		internal static extern uint enet_host_get_packets_received(IntPtr host);

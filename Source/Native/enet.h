@@ -124,6 +124,7 @@
 	#include <poll.h>
 	#include <arpa/inet.h>
 	#include <netinet/in.h>
+	#define ENET_UDP_SEGMENT 103
 	#include <netinet/tcp.h>
 	#include <netdb.h>
 	#include <unistd.h>
@@ -530,6 +531,8 @@ extern "C" {
 		ENET_HOST_BUFFER_SIZE_MAX              = 16 * 1024 * 1024,
 		ENET_HOST_BANDWIDTH_THROTTLE_INTERVAL  = 1000,
 		ENET_HOST_DEFAULT_MTU                  = 1280,
+		ENET_HOST_SEND_GROUP_MAX               = 32,
+		ENET_PEER_SINGLE_SEND_TIME             = 30000,
 		ENET_HOST_DEFAULT_MAXIMUM_PACKET_SIZE  = 32 * 1024 * 1024,
 		ENET_HOST_DEFAULT_MAXIMUM_WAITING_DATA = 32 * 1024 * 1024,
 		ENET_PEER_DEFAULT_ROUND_TRIP_TIME      = 1,
@@ -590,6 +593,7 @@ extern "C" {
 		uint32_t nextTimeout;
 		uint32_t earliestTimeout;
 		uint64_t totalPacketsSent;
+		uint32_t singleSendUntil;
 		uint64_t totalPacketsLost;
 		uint32_t packetThrottle;
 		uint32_t packetThrottleThreshold;
@@ -687,6 +691,14 @@ extern "C" {
 		size_t peersInUse;
 		uint32_t sendScanTime;
 		int sendScanNeeded;
+		uint8_t* groupData;
+		size_t groupLimit;
+		size_t groupCount;
+		size_t groupLongest;
+		size_t groupShortest;
+		uint32_t totalSentGroups;
+		uint32_t totalUnsentPackets;
+		uint16_t groupLengths[ENET_HOST_SEND_GROUP_MAX];
 	} ENetHost;
 
 /*
@@ -784,10 +796,13 @@ extern "C" {
 
 	ENET_API uint32_t enet_host_get_peers_count(const ENetHost*);
 	ENET_API uint32_t enet_host_get_packets_sent(const ENetHost*);
+	ENET_API uint32_t enet_host_get_groups_sent(const ENetHost*);
+	ENET_API uint32_t enet_host_get_packets_unsent(const ENetHost*);
 	ENET_API uint32_t enet_host_get_packets_received(const ENetHost*);
 	ENET_API uint32_t enet_host_get_bytes_sent(const ENetHost*);
 	ENET_API uint32_t enet_host_get_bytes_received(const ENetHost*);
 	ENET_API void enet_host_set_max_duplicate_peers(ENetHost*, uint16_t);
+	ENET_API uint32_t enet_host_set_send_group(ENetHost*, uint32_t);
 	ENET_API void enet_host_set_intercept_callback(ENetHost*, ENetInterceptCallback);
 	ENET_API void enet_host_set_checksum_callback(ENetHost*, ENetChecksumCallback);
 
@@ -2043,6 +2058,9 @@ extern "C" {
 		if (host->peersInUse < used)
 			host->peersInUse = used;
 	}
+
+	static int enet_socket_can_group(ENetSocket);
+	static int enet_socket_send_group(ENetSocket, const ENetAddress*, const void*, size_t, size_t);
 
 	static void enet_protocol_change_state(ENetHost* host, ENetPeer* peer, ENetPeerState state) {
 		if (state == ENET_PEER_STATE_CONNECTED || state == ENET_PEER_STATE_DISCONNECT_LATER)
@@ -3397,10 +3415,124 @@ extern "C" {
 		return canPing;
 	}
 
+	/* Datagrams for one peer wait in groupData, each in its own piece of mtu bytes, until they leave with one system call (Linux, UDP_SEGMENT).
+	   The kernel cuts the group into pieces of equal length, only the last may be shorter, so the others get zero bytes at their end:
+	   a receiver stops reading a datagram at the command number 0. */
+	static int enet_protocol_send_group(ENetHost* host, ENetPeer* peer) {
+		size_t count = host->groupCount, stride = host->mtu, longest = host->groupLongest, index;
+		int sentLength = 0;
+
+		host->groupCount = 0;
+
+		if (count == 0)
+			return 0;
+
+		if (count > 1) {
+			size_t length = longest * (count - 1) + host->groupLengths[count - 1];
+
+			for (index = 0; index < count; ++index) {
+				uint8_t* piece = host->groupData + index * longest;
+
+				if (index > 0)
+					memmove(piece, host->groupData + index * stride, host->groupLengths[index]);
+
+				if (index + 1 < count)
+					memset(piece + host->groupLengths[index], 0, longest - host->groupLengths[index]);
+			}
+
+			sentLength = enet_socket_send_group(host->socket, &peer->address, host->groupData, length, longest);
+
+			if (sentLength >= -1) {
+				if (sentLength > 0) {
+					++host->totalSentGroups;
+					host->totalSentPackets += count;
+				} else {
+					host->totalUnsentPackets += count;
+				}
+
+				return sentLength;
+			}
+
+			/* This path takes no groups, for example because it lets only smaller datagrams through. The pieces are in place already, send them one by one and try groups again later */
+			peer->singleSendUntil = host->serviceTime + ENET_PEER_SINGLE_SEND_TIME;
+
+			if (peer->singleSendUntil == 0)
+				peer->singleSendUntil = 1;
+
+			stride = longest;
+			sentLength = 0;
+		}
+
+		for (index = 0; index < count; ++index) {
+			ENetBuffer buffer;
+			int sent;
+
+			buffer.data = host->groupData + index * stride;
+			buffer.dataLength = host->groupLengths[index];
+			sent = enet_socket_send(host->socket, &peer->address, &buffer, 1);
+
+			if (sent < 0)
+				return -1;
+
+			if (sent > 0)
+				++host->totalSentPackets;
+			else
+				++host->totalUnsentPackets;
+
+			sentLength += sent;
+		}
+
+		return sentLength;
+	}
+
+	/* Copies the datagram that is ready in host->buffers behind the others of this peer. A much shorter or longer one starts a new group, so little is filled up */
+	static int enet_protocol_add_to_group(ENetHost* host, ENetPeer* peer) {
+		size_t length = 0, index, longest, shortest;
+		uint8_t* data;
+		int sentLength = 0;
+
+		for (index = 0; index < host->bufferCount; ++index)
+			length += host->buffers[index].dataLength;
+
+		if (host->groupCount > 0) {
+			size_t last = host->groupLengths[host->groupCount - 1];
+
+			longest = ENET_MAX(host->groupLongest, length);
+			shortest = ENET_MIN(host->groupShortest, last);
+
+			if (host->groupCount >= host->groupLimit || shortest * 4 < longest * 3) {
+				sentLength = enet_protocol_send_group(host, peer);
+
+				if (sentLength < 0)
+					return -1;
+			} else {
+				host->groupLongest = longest;
+				host->groupShortest = shortest;
+			}
+		}
+
+		if (host->groupCount == 0) {
+			host->groupLongest = length;
+			host->groupShortest = length;
+		}
+
+		data = host->groupData + host->groupCount * host->mtu;
+
+		for (index = 0; index < host->bufferCount; ++index) {
+			memcpy(data, host->buffers[index].data, host->buffers[index].dataLength);
+			data += host->buffers[index].dataLength;
+		}
+
+		host->groupLengths[host->groupCount++] = (uint16_t)length;
+
+		return sentLength;
+	}
+
 	static int enet_protocol_send_outgoing_commands(ENetHost* host, ENetEvent* event, int checkForTimeouts) {
 		uint8_t headerData[sizeof(ENetProtocolHeader) + sizeof(enet_checksum)];
 		ENetProtocolHeader* header = (ENetProtocolHeader*)headerData;
 		int sentLength = 0;
+		int grouped = 0;
 		ENetList sentUnreliableCommands;
 
 		/* Pings and timeouts depend on serviceTime alone, so within one millisecond only new commands give a scan something to do */
@@ -3417,6 +3549,10 @@ extern "C" {
 				if (currentPeer->state == ENET_PEER_STATE_DISCONNECTED || currentPeer->state == ENET_PEER_STATE_ZOMBIE || (sendPass > 0 && !currentPeer->continueSending))
 					continue;
 
+				grouped = 0;
+
+				nextDatagram:
+
 				currentPeer->continueSending = 0;
 
 				host->headerFlags = 0;
@@ -3432,6 +3568,7 @@ extern "C" {
 
 				if (checkForTimeouts != 0 && !enet_list_empty(&currentPeer->sentReliableCommands) && ENET_TIME_GREATER_EQUAL(host->serviceTime, currentPeer->nextTimeout) && enet_protocol_check_timeouts(host, currentPeer, event) == 1) {
 					if (event != NULL && event->type != ENET_EVENT_TYPE_NONE) {
+						host->groupCount = 0;
 						host->sendScanNeeded = 1;
 
 						return 1;
@@ -3475,11 +3612,31 @@ extern "C" {
 				}
 
 				currentPeer->lastSendTime = host->serviceTime;
-				sentLength = enet_socket_send(host->socket, &currentPeer->address, host->buffers, host->bufferCount);
+
+				if (currentPeer->singleSendUntil != 0 && ENET_TIME_GREATER_EQUAL(host->serviceTime, currentPeer->singleSendUntil))
+					currentPeer->singleSendUntil = 0;
+
+				if (host->groupLimit > 1 && currentPeer->state == ENET_PEER_STATE_CONNECTED && currentPeer->singleSendUntil == 0 && host->checksumCallback == NULL) {
+					sentLength = enet_protocol_add_to_group(host, currentPeer);
+					grouped++;
+				} else {
+					int groupLength = enet_protocol_send_group(host, currentPeer);
+
+					sentLength = enet_socket_send(host->socket, &currentPeer->address, host->buffers, host->bufferCount);
+
+					if (sentLength >= 0)
+						host->totalSentPackets++;
+
+					if (groupLength < 0)
+						sentLength = -1;
+					else if (sentLength >= 0)
+						sentLength += groupLength;
+				}
 
 				enet_protocol_remove_sent_unreliable_commands(currentPeer, &sentUnreliableCommands);
 
 				if (sentLength < 0) {
+					host->groupCount = 0;
 					host->sendScanNeeded = 1;
 
 					return -1;
@@ -3487,9 +3644,24 @@ extern "C" {
 
 				host->totalSentData += sentLength;
 				currentPeer->totalDataSent += sentLength;
-				host->totalSentPackets++;
+
+				if (grouped > 0 && (size_t)grouped < host->groupLimit && currentPeer->continueSending && currentPeer->state == ENET_PEER_STATE_CONNECTED)
+					goto nextDatagram;
 
 				nextPeer:
+
+				if (host->groupCount > 0) {
+					sentLength = enet_protocol_send_group(host, currentPeer);
+
+					if (sentLength < 0) {
+						host->sendScanNeeded = 1;
+
+						return -1;
+					}
+
+					host->totalSentData += sentLength;
+					currentPeer->totalDataSent += sentLength;
+				}
 
 				if (currentPeer->continueSending)
 					continueSending = sendPass + 1;
@@ -3932,6 +4104,7 @@ extern "C" {
 		peer->nextTimeout = 0;
 		peer->earliestTimeout = 0;
 		peer->totalPacketsSent = 0;
+		peer->singleSendUntil = 0;
 		peer->totalPacketsLost = 0;
 		peer->packetThrottle = ENET_PEER_DEFAULT_PACKET_THROTTLE;
 		peer->packetThrottleThreshold = ENET_PEER_PACKET_THROTTLE_THRESHOLD;
@@ -4534,6 +4707,12 @@ extern "C" {
 		host->maximumWaitingData = ENET_HOST_DEFAULT_MAXIMUM_WAITING_DATA;
 		host->interceptCallback = NULL;
 
+		host->groupLimit = 1;
+
+		#ifdef ENET_SEND_GROUP_DEFAULT
+			enet_host_set_send_group(host, ENET_SEND_GROUP_DEFAULT);
+		#endif
+
 		enet_list_clear(&host->dispatchQueue);
 
 		for (currentPeer = host->peers; currentPeer < &host->peers[host->peerCount]; ++currentPeer) {
@@ -4564,6 +4743,9 @@ extern "C" {
 		for (currentPeer = host->peers; currentPeer < &host->peers[host->peerCount]; ++currentPeer) {
 			enet_peer_reset(currentPeer);
 		}
+
+		if (host->groupData != NULL)
+			enet_free(host->groupData);
 
 		enet_free(host->peers);
 		enet_free(host);
@@ -5708,6 +5890,14 @@ extern "C" {
 		return host->totalSentPackets;
 	}
 
+	uint32_t enet_host_get_groups_sent(const ENetHost* host) {
+		return host->totalSentGroups;
+	}
+
+	uint32_t enet_host_get_packets_unsent(const ENetHost* host) {
+		return host->totalUnsentPackets;
+	}
+
 	uint32_t enet_host_get_packets_received(const ENetHost* host) {
 		return host->totalReceivedPackets;
 	}
@@ -5730,12 +5920,107 @@ extern "C" {
 		host->duplicatePeers = number;
 	}
 
+	/* How many datagrams for one peer may leave with one system call. Returns what the host uses from now on: 1 where the system cannot do it or nothing was asked for */
+	uint32_t enet_host_set_send_group(ENetHost* host, uint32_t number) {
+		if (number > ENET_HOST_SEND_GROUP_MAX)
+			number = ENET_HOST_SEND_GROUP_MAX;
+
+		if (number > 1 && host->groupData == NULL) {
+			if (enet_socket_can_group(host->socket))
+				host->groupData = (uint8_t*)enet_malloc(ENET_HOST_SEND_GROUP_MAX * (size_t)host->mtu);
+
+			if (host->groupData == NULL)
+				number = 1;
+		}
+
+		host->groupLimit = number > 1 ? number : 1;
+
+		return (uint32_t)host->groupLimit;
+	}
+
 	void enet_host_set_intercept_callback(ENetHost* host, ENetInterceptCallback callback) {
 		host->interceptCallback = callback;
 	}
 
 	void enet_host_set_checksum_callback(ENetHost* host, ENetChecksumCallback callback) {
 		host->checksumCallback = callback;
+	}
+
+	/* UDP_SEGMENT, Linux 4.18 and newer. Older systems ignore the control message and would send one giant datagram, so ask first */
+	static int enet_socket_can_group(ENetSocket socket) {
+		#ifdef __linux__
+			int value = 0;
+			socklen_t length = sizeof(value);
+
+			return getsockopt(socket, IPPROTO_UDP, ENET_UDP_SEGMENT, &value, &length) == 0;
+		#else
+			(void)socket;
+
+			return 0;
+		#endif
+	}
+
+	/* -2: the path does not take this group, nothing was sent. 0: lost */
+	static int enet_socket_send_group(ENetSocket socket, const ENetAddress* address, const void* data, size_t dataLength, size_t pieceLength) {
+		#ifdef __linux__
+			struct msghdr msgHdr;
+			struct sockaddr_in6 sin;
+			struct iovec part;
+			union {
+				struct cmsghdr header;
+				char space[CMSG_SPACE(sizeof(uint16_t))];
+			} control;
+			struct cmsghdr* message;
+			uint16_t piece = (uint16_t)pieceLength;
+			ssize_t sentLength;
+
+			memset(&msgHdr, 0, sizeof(msgHdr));
+			memset(&sin, 0, sizeof(sin));
+			memset(&control, 0, sizeof(control));
+
+			sin.sin6_family = AF_INET6;
+			sin.sin6_port = ENET_HOST_TO_NET_16(address->port);
+			sin.sin6_addr = address->ipv6;
+			part.iov_base = (void*)data;
+			part.iov_len = dataLength;
+			msgHdr.msg_name = &sin;
+			msgHdr.msg_namelen = sizeof(sin);
+			msgHdr.msg_iov = &part;
+			msgHdr.msg_iovlen = 1;
+			msgHdr.msg_control = control.space;
+			msgHdr.msg_controllen = sizeof(control.space);
+			message = CMSG_FIRSTHDR(&msgHdr);
+			message->cmsg_level = IPPROTO_UDP;
+			message->cmsg_type = ENET_UDP_SEGMENT;
+			message->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+			memcpy(CMSG_DATA(message), &piece, sizeof(piece));
+			sentLength = sendmsg(socket, &msgHdr, MSG_NOSIGNAL);
+
+			/* A full send buffer empties within a millisecond or two. Waiting that long is better than losing a whole group */
+			if (sentLength == -1 && (errno == EWOULDBLOCK || errno == EAGAIN || errno == ENOBUFS || errno == ENOMEM)) {
+				struct pollfd ready;
+
+				ready.fd = socket;
+				ready.events = POLLOUT;
+				ready.revents = 0;
+				poll(&ready, 1, 2);
+				sentLength = sendmsg(socket, &msgHdr, MSG_NOSIGNAL);
+			}
+
+			if (sentLength == -1) {
+				if (errno == EINVAL || errno == EMSGSIZE || errno == EIO || errno == ENOPROTOOPT || errno == EOPNOTSUPP)
+					return -2;
+
+				/* Anything else is about this one address, nobody else may wait for it. Only a broken socket is an error of the host */
+				return errno == EBADF || errno == ENOTSOCK ? -1 : 0;
+			}
+
+			return (int)sentLength;
+		#else
+			(void)socket; (void)address; (void)data; (void)dataLength; (void)pieceLength;
+
+			return -2;
+		#endif
 	}
 
 	uint32_t enet_peer_get_id(const ENetPeer* peer) {
