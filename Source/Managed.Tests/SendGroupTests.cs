@@ -13,6 +13,16 @@ namespace ENet.Tests {
 	public class SendGroupTests {
 		private static bool Linux => RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
 
+		/// <summary>Set by the run with a small loopback MTU: there the system refuses every group and the datagrams must arrive one by one.</summary>
+		private static bool SmallPath => Environment.GetEnvironmentVariable("ENET_SMALL_PATH") == "1";
+
+		private static void ExpectGroups(Host server, uint atLeast) {
+			if (SmallPath)
+				Assert.Equal(0u, server.GroupsSent);
+			else if (Linux)
+				Assert.True(server.GroupsSent >= atLeast, $"{server.GroupsSent} groups");
+		}
+
 		private static byte[] Make(int number, int length) {
 			byte[] data = new byte[length];
 			new Random(number).NextBytes(data);
@@ -87,8 +97,8 @@ namespace ENet.Tests {
 			Assert.Equal(sent.Count, got.Count);
 			Assert.All(Enumerable.Range(0, sent.Count), i => Assert.Equal(sent[i], got[i]));
 
-			if (Linux)
-				Assert.True(pair.Server.GroupsSent >= 30, $"{pair.Server.GroupsSent} groups");
+			ExpectGroups(pair.Server, 30);
+			Assert.Equal(0u, pair.Server.PacketsUnsent);
 		}
 
 		[Fact]
@@ -99,32 +109,126 @@ namespace ENet.Tests {
 			InterceptCallback lose = (ref Event e, ref Address address, IntPtr data, int length) => random.Next(100) < 15 ? 1 : 0;
 			pair.Server.SetInterceptCallback(lose);
 			pair.Client.SetInterceptCallback(lose);
-			List<byte[]> sent = new List<byte[]>();
+			List<byte[]> sent = new List<byte[]>(), got = new List<byte[]>(), voice = new List<byte[]>();
+			List<int> heard = new List<int>();
 
-			for (int i = 0; i < 40; i++) {
-				byte[] data = Make(i, 20000 + i * 37);
-				sent.Add(data);
-				Send(pair.ServerToClient, 0, data, PacketFlags.Reliable);
-				Send(pair.ServerToClient, 1, new byte[] { 255, 255, 255, 127, 9 }, PacketFlags.Unsequenced);
-			}
-
-			List<byte[]> got = new List<byte[]>();
-			bool all = pair.PumpUntil(() => got.Count >= sent.Count, (host, e) => {
+			void Take(Host host, Event e) {
 				if (e.Type != EventType.Receive)
 					return;
 
-				if (e.Packet.Length > 100) {
-					byte[] data = new byte[e.Packet.Length];
-					e.Packet.CopyTo(data);
+				byte[] data = new byte[e.Packet.Length];
+				e.Packet.CopyTo(data);
+				e.Packet.Dispose();
+
+				if (e.ChannelID == 0) {
 					got.Add(data);
+				} else {
+					int number = BitConverter.ToInt32(data);
+					Assert.Equal(voice[number], data);
+					heard.Add(number);
+				}
+			}
+
+			for (int i = 0; i < 40; i++) {
+				sent.Add(Make(i, 20000 + i * 37));
+				Send(pair.ServerToClient, 0, sent[i], PacketFlags.Reliable);
+
+				for (int k = 0; k < 5; k++) {
+					voice.Add(Make(voice.Count, 1100 + k));
+					Send(pair.ServerToClient, 1, voice[voice.Count - 1], PacketFlags.Unsequenced | PacketFlags.Unthrottled);
 				}
 
-				e.Packet.Dispose();
-			}, 60000);
+				pair.PumpUntil(() => false, Take, 5);
+			}
+
+			bool all = pair.PumpUntil(() => got.Count >= sent.Count, Take, 60000);
 			GC.KeepAlive(lose);
 
 			Assert.True(all, $"{got.Count} of {sent.Count} arrived");
 			Assert.All(Enumerable.Range(0, sent.Count), i => Assert.Equal(sent[i], got[i]));
+			Assert.InRange(heard.Count, voice.Count * 6 / 10, voice.Count);
+			Assert.Equal(heard.OrderBy(n => n), heard);
+			ExpectGroups(pair.Server, 10);
+		}
+
+		/// <summary>Packets are freed while the server walks over its peers, and the callback may use the server: here it flushes, or ends the connection.</summary>
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public void ACallback_InTheMiddleOfABurst_SendsNothingToAnotherPeer(bool disconnect) {
+			using LoopbackPair pair = new LoopbackPair();
+			using Host other = new Host();
+			other.Create(1, 2);
+			Address address = new Address { Port = pair.ServerPort };
+			address.SetIP("127.0.0.1");
+			other.Connect(address, 2);
+			Peer second = default;
+			bool connected = false;
+			List<int> first = new List<int>(), got = new List<int>();
+
+			void Pump(Func<bool> until, int timeout) {
+				pair.PumpUntil(() => {
+					while (other.Service(0, out Event e) > 0 || other.CheckEvents(out e) > 0) {
+						if (e.Type == EventType.Connect) {
+							connected = true;
+						} else if (e.Type == EventType.Receive) {
+							byte[] data = new byte[e.Packet.Length];
+							e.Packet.CopyTo(data);
+							e.Packet.Dispose();
+							Assert.Equal(Make(got.Count, 1100 + got.Count), data);
+							got.Add(got.Count);
+						}
+					}
+
+					return until();
+				}, (host, e) => {
+					if (e.Type == EventType.Connect && host == pair.Server)
+						second = e.Peer;
+					else if (e.Type == EventType.Receive)
+						first.Add(e.Packet.Length);
+					else if (e.Type != EventType.Connect && e.Peer.ID != second.ID)
+						first.Add(-1);
+
+					if (e.Type == EventType.Receive)
+						e.Packet.Dispose();
+				}, timeout);
+			}
+
+			Pump(() => connected && second.IsSet, 5000);
+			Assert.True(second.IsSet);
+			pair.Server.SetSendGroup(16);
+			int called = 0;
+			ulong before = pair.ServerToClient.BytesSent;
+			PacketFreeCallback callback = packet => {
+				if (++called != 3)
+					return;
+
+				if (disconnect)
+					second.DisconnectNow(5);
+				else
+					pair.Server.Flush();
+			};
+
+			for (int i = 0; i < 12; i++) {
+				Packet packet = default;
+				byte[] data = Make(i, 1100 + i);
+				packet.Create(data, data.Length, PacketFlags.Unsequenced);
+				packet.SetFreeCallback(callback);
+				Assert.True(second.Send(1, ref packet));
+			}
+
+			pair.Server.Flush();
+			Assert.InRange(pair.ServerToClient.BytesSent - before, 0ul, 200ul); // an acknowledgement or a ping, never a packet of the burst
+			Pump(() => got.Count >= 12, disconnect ? 500 : 5000);
+			GC.KeepAlive(callback);
+
+			if (!disconnect) // a client that is told to go at once forgets what it has not read yet
+				Assert.Equal(12, got.Count);
+
+			Assert.Equal(12, called);
+			Assert.Empty(first);
+			Assert.Equal(PeerState.Connected, pair.ServerToClient.State);
+			ExpectGroups(pair.Server, 1);
 		}
 
 		[Fact]
@@ -135,6 +239,8 @@ namespace ENet.Tests {
 			for (int i = 0; i < 12; i++)
 				Send(pair.ServerToClient, 0, Make(i, 1100), PacketFlags.Reliable);
 
+			pair.Server.Flush();
+			ExpectGroups(pair.Server, 1);
 			pair.ServerToClient.DisconnectLater(7);
 			int got = 0;
 			uint reason = 0;

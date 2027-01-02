@@ -762,7 +762,7 @@ namespace ENet {
 			}
 		}
 
-		/// <summary>Datagrams that a host with a send group could not hand to the system, because its send buffer stayed full.</summary>
+		/// <summary>Datagrams of a host with a send group that the system did not take: its send buffer stayed full, or the address cannot be reached.</summary>
 		public uint PacketsUnsent {
 			get {
 				ThrowIfNotCreated();
