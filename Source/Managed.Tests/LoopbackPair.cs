@@ -15,10 +15,12 @@ namespace ENet.Tests {
 		public readonly Host Client = new Host();
 		public Peer ClientToServer;
 		public Peer ServerToClient;
+		public readonly ushort ServerPort;
 
 		public LoopbackPair(int channelLimit = 2) {
 			ushort port = (ushort)Interlocked.Increment(ref nextPort);
 
+			ServerPort = port;
 			Address listenAddress = new Address { Port = port };
 
 			Server.Create(listenAddress, 8, channelLimit);

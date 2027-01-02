@@ -743,6 +743,34 @@ namespace ENet {
 			Native.enet_host_channel_limit(nativeHost, (IntPtr)channelLimit);
 		}
 
+		/// <summary>
+		/// Lets up to this many datagrams for one peer leave with one system call (Linux 4.18 and newer, at most 32). Returns what
+		/// the host uses from now on: 1 where the system cannot do it. Off (1) until it is called. Receivers need no change.
+		/// </summary>
+		public uint SetSendGroup(uint number) {
+			ThrowIfNotCreated();
+
+			return Native.enet_host_set_send_group(nativeHost, number);
+		}
+
+		/// <summary>How many times two or more datagrams left with one system call.</summary>
+		public uint GroupsSent {
+			get {
+				ThrowIfNotCreated();
+
+				return Native.enet_host_get_groups_sent(nativeHost);
+			}
+		}
+
+		/// <summary>Datagrams of a host with a send group that the system did not take: its send buffer stayed full, or the address cannot be reached.</summary>
+		public uint PacketsUnsent {
+			get {
+				ThrowIfNotCreated();
+
+				return Native.enet_host_get_packets_unsent(nativeHost);
+			}
+		}
+
 		public void SetMaxDuplicatePeers(ushort number) {
 			ThrowIfNotCreated();
 
@@ -1050,7 +1078,7 @@ namespace ENet {
 		public const uint timeoutLimit = 32;
 		public const uint timeoutMinimum = 5000;
 		public const uint timeoutMaximum = 30000;
-		public const uint version = (2 << 16) | (7 << 8) | (3);
+		public const uint version = (2 << 16) | (8 << 8) | (0);
 
 		public static uint Time {
 			get {
@@ -1284,6 +1312,15 @@ namespace ENet {
 
 		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
 		internal static extern uint enet_host_get_packets_sent(IntPtr host);
+
+		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
+		internal static extern uint enet_host_get_groups_sent(IntPtr host);
+
+		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
+		internal static extern uint enet_host_get_packets_unsent(IntPtr host);
+
+		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
+		internal static extern uint enet_host_set_send_group(IntPtr host, uint number);
 
 		[DllImport(nativeLibrary, CallingConvention = CallingConvention.Cdecl)]
 		internal static extern uint enet_host_get_packets_received(IntPtr host);
