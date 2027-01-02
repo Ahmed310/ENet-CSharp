@@ -67,6 +67,14 @@ namespace ENet.Tests {
 				return Player.PacketsThrottle;
 			}
 
+			public void Group(uint number) {
+				server.SetSendGroup(number);
+			}
+
+			public void Flush() {
+				server.Flush();
+			}
+
 			public void Pump(int milliseconds, Func<bool> done = null, Action<byte[], int> received = null, Action<Event> atServer = null) {
 				for (long end = clock.ElapsedMilliseconds + milliseconds; clock.ElapsedMilliseconds < end && (done == null || !done());) {
 					int result;
@@ -157,6 +165,44 @@ namespace ENet.Tests {
 			Packet packet = default;
 			packet.Create(payload, size, flags);
 			Assert.True(peer.Send(channel, ref packet));
+		}
+
+		/// <summary>The throttle drops packets while the next datagram is built. Their free callback may use the host, so it must come later.</summary>
+		[Theory]
+		[InlineData(1)]
+		[InlineData(16)]
+		public void TheCallback_OfADroppedPacket_MayFlushTheHost(uint group) {
+			using Line line = new Line();
+			line.Brake();
+			line.Group(group);
+			const int bursts = 40, size = 1100;
+			int freed = 0;
+			PacketFreeCallback callback = packet => {
+				freed++;
+				line.Flush();
+			};
+
+			Dictionary<byte, List<int>> got = Deliver(line, bursts, size, burst => {
+				for (int i = 0; i < 8; i++) {
+					byte[] payload = new byte[size];
+					int number = burst * 8 + i;
+					payload[0] = Ordinary;
+					BitConverter.TryWriteBytes(payload.AsSpan(1), number);
+
+					for (int k = 5; k < size; k++)
+						payload[k] = (byte)(number + k);
+
+					Packet packet = default;
+					packet.Create(payload, size, PacketFlags.Unsequenced);
+					packet.SetFreeCallback(callback);
+					Assert.True(line.Player.Send(0, ref packet));
+				}
+			});
+			GC.KeepAlive(callback);
+
+			Assert.Equal(bursts * 8, freed);
+			Assert.InRange(got[Ordinary].Count, bursts * 8 * 6 / 10, bursts * 8 * 95 / 100);
+			Assert.Equal(got[Ordinary].Distinct().Count(), got[Ordinary].Count);
 		}
 
 		private static Dictionary<byte, List<int>> Deliver(Line line, int bursts, int ordinarySize, Action<int> queueBurst) {

@@ -698,7 +698,6 @@ extern "C" {
 		size_t groupCount;
 		size_t groupLongest;
 		size_t groupShortest;
-		int groupMayWait;
 		uint32_t totalSentGroups;
 		uint32_t totalUnsentPackets;
 		uint16_t groupLengths[ENET_HOST_SEND_GROUP_MAX];
@@ -2226,6 +2225,22 @@ extern "C" {
 			enet_peer_disconnect(peer, peer->eventData);
 	}
 
+	/* A free callback may send, flush, disconnect or reset a peer, so nothing is freed while datagrams are built or wait in a group */
+	static void enet_protocol_free_handled_commands(ENetPeer* peer, ENetList* sentUnreliableCommands, ENetList* droppedCommands) {
+		while (!enet_list_empty(droppedCommands)) {
+			ENetOutgoingCommand* outgoingCommand = (ENetOutgoingCommand*)enet_list_remove(enet_list_front(droppedCommands));
+
+			--outgoingCommand->packet->referenceCount;
+
+			if (outgoingCommand->packet->referenceCount == 0)
+				enet_packet_destroy(outgoingCommand->packet);
+
+			enet_free(outgoingCommand);
+		}
+
+		enet_protocol_remove_sent_unreliable_commands(peer, sentUnreliableCommands);
+	}
+
 	static ENetOutgoingCommand* enet_protocol_find_sent_reliable_command(ENetList* list, uint16_t reliableSequenceNumber, uint8_t channelID) {
 		ENetListIterator currentCommand;
 
@@ -3263,7 +3278,7 @@ extern "C" {
 		return 0;
 	}
 
-	static int enet_protocol_check_outgoing_commands(ENetHost* host, ENetPeer* peer, ENetList* sentUnreliableCommands) {
+	static int enet_protocol_check_outgoing_commands(ENetHost* host, ENetPeer* peer, ENetList* sentUnreliableCommands, ENetList* droppedCommands) {
 		ENetProtocol* command = &host->commands[host->commandCount];
 		ENetBuffer* buffer = &host->buffers[host->bufferCount];
 		ENetOutgoingCommand* outgoingCommand;
@@ -3362,13 +3377,7 @@ extern "C" {
 						unreliableSequenceNumber = outgoingCommand->unreliableSequenceNumber;
 
 						for (;;) {
-							--outgoingCommand->packet->referenceCount;
-
-							if (outgoingCommand->packet->referenceCount == 0)
-								enet_packet_destroy(outgoingCommand->packet);
-
-							enet_list_remove(&outgoingCommand->outgoingCommandList);
-							enet_free(outgoingCommand);
+							enet_list_insert(enet_list_end(droppedCommands), enet_list_remove(&outgoingCommand->outgoingCommandList));
 
 							if (currentCommand == enet_list_end(&peer->outgoingCommands))
 								break;
@@ -3432,7 +3441,7 @@ extern "C" {
 	/* Datagrams for one peer wait in groupData, each in its own piece of mtu bytes, until they leave with one system call (Linux, UDP_SEGMENT).
 	   The kernel cuts the group into pieces of equal length, only the last may be shorter, so the others get zero bytes at their end:
 	   a receiver stops reading a datagram at the command number 0. The group knows its own peer and address, whoever sends it. */
-	static int enet_protocol_send_group(ENetHost* host) {
+	static int enet_protocol_send_group(ENetHost* host, int* mayWait) {
 		ENetPeer* peer = host->groupPeer;
 		size_t count = host->groupCount, stride = host->mtu, longest = host->groupLongest, index;
 
@@ -3452,7 +3461,7 @@ extern "C" {
 					memset(piece + host->groupLengths[index], 0, longest - host->groupLengths[index]);
 			}
 
-			sentLength = enet_socket_send_group(host->socket, &host->groupAddress, host->groupData, length, longest, &host->groupMayWait);
+			sentLength = enet_socket_send_group(host->socket, &host->groupAddress, host->groupData, length, longest, mayWait);
 
 			if (sentLength == -1)
 				return -1;
@@ -3497,7 +3506,7 @@ extern "C" {
 	}
 
 	/* Copies the datagram that is ready in host->buffers behind the others of this peer. A much shorter or longer one starts a new group, so little is filled up */
-	static int enet_protocol_add_to_group(ENetHost* host, ENetPeer* peer) {
+	static int enet_protocol_add_to_group(ENetHost* host, ENetPeer* peer, int* mayWait) {
 		size_t length = 0, index;
 		uint8_t* data;
 
@@ -3509,7 +3518,7 @@ extern "C" {
 			size_t shortest = ENET_MIN(host->groupShortest, host->groupLengths[host->groupCount - 1]);
 
 			if (host->groupPeer != peer || host->groupCount >= host->groupLimit || shortest * 4 < longest * 3) {
-				if (enet_protocol_send_group(host) < 0)
+				if (enet_protocol_send_group(host, mayWait) < 0)
 					return -1;
 			} else {
 				host->groupLongest = longest;
@@ -3541,7 +3550,8 @@ extern "C" {
 		ENetProtocolHeader* header = (ENetProtocolHeader*)headerData;
 		int sentLength = 0;
 		size_t grouped = 0;
-		ENetList sentUnreliableCommands;
+		int mayWait = 1;
+		ENetList sentUnreliableCommands, droppedCommands;
 
 		/* Pings and timeouts depend on serviceTime alone, so within one millisecond only new commands give a scan something to do */
 		if (!host->sendScanNeeded && host->sendScanTime == host->serviceTime)
@@ -3550,9 +3560,8 @@ extern "C" {
 		/* What is queued from here on, by the scan itself or by a callback, sets it again */
 		host->sendScanNeeded = 0;
 
-		host->groupMayWait = 1;
-
 		enet_list_clear(&sentUnreliableCommands);
+		enet_list_clear(&droppedCommands);
 
 		for (int sendPass = 0, continueSending = 0; sendPass <= continueSending; ++sendPass) {
 			for (ENetPeer* currentPeer = host->peers; currentPeer < &host->peers[host->peersInUse]; ++currentPeer) {
@@ -3586,9 +3595,9 @@ extern "C" {
 					}
 				}
 
-				if (((enet_list_empty(&currentPeer->outgoingCommands) && enet_list_empty(&currentPeer->outgoingSendReliableCommands)) || enet_protocol_check_outgoing_commands(host, currentPeer, &sentUnreliableCommands)) && enet_list_empty(&currentPeer->sentReliableCommands) && ENET_TIME_DIFFERENCE(host->serviceTime, currentPeer->lastReceiveTime) >= currentPeer->pingInterval && currentPeer->mtu - host->packetSize >= sizeof(ENetProtocolPing)) {
+				if (((enet_list_empty(&currentPeer->outgoingCommands) && enet_list_empty(&currentPeer->outgoingSendReliableCommands)) || enet_protocol_check_outgoing_commands(host, currentPeer, &sentUnreliableCommands, &droppedCommands)) && enet_list_empty(&currentPeer->sentReliableCommands) && ENET_TIME_DIFFERENCE(host->serviceTime, currentPeer->lastReceiveTime) >= currentPeer->pingInterval && currentPeer->mtu - host->packetSize >= sizeof(ENetProtocolPing)) {
 					enet_peer_ping(currentPeer);
-					enet_protocol_check_outgoing_commands(host, currentPeer, &sentUnreliableCommands);
+					enet_protocol_check_outgoing_commands(host, currentPeer, &sentUnreliableCommands, &droppedCommands);
 				}
 
 				if (host->commandCount == 0)
@@ -3628,15 +3637,14 @@ extern "C" {
 				if (host->groupLimit > 1 && currentPeer->state == ENET_PEER_STATE_CONNECTED && currentPeer->singleSendUntil == 0 && host->checksumCallback == NULL) {
 					++grouped;
 
-					if (enet_protocol_add_to_group(host, currentPeer) < 0) {
-						enet_protocol_remove_sent_unreliable_commands(currentPeer, &sentUnreliableCommands);
+					if (enet_protocol_add_to_group(host, currentPeer, &mayWait) < 0) {
+						enet_protocol_free_handled_commands(currentPeer, &sentUnreliableCommands, &droppedCommands);
 
 						host->sendScanNeeded = 1;
 
 						return -1;
 					}
 
-					/* The packets of the group are freed when it has left: their callbacks may send, disconnect or reset a peer */
 					if (grouped < host->groupLimit && currentPeer->continueSending && currentPeer->singleSendUntil == 0)
 						goto nextDatagram;
 
@@ -3648,7 +3656,7 @@ extern "C" {
 				if (sentLength < 0 && host->groupLimit > 1 && !enet_socket_is_broken())
 					sentLength = 0;
 
-				enet_protocol_remove_sent_unreliable_commands(currentPeer, &sentUnreliableCommands);
+				enet_protocol_free_handled_commands(currentPeer, &sentUnreliableCommands, &droppedCommands);
 
 				if (sentLength < 0) {
 					host->sendScanNeeded = 1;
@@ -3666,16 +3674,14 @@ extern "C" {
 
 				nextPeer:
 
-				if (host->groupCount > 0) {
-					sentLength = enet_protocol_send_group(host);
+				sentLength = host->groupCount > 0 ? enet_protocol_send_group(host, &mayWait) : 0;
 
-					enet_protocol_remove_sent_unreliable_commands(currentPeer, &sentUnreliableCommands);
+				enet_protocol_free_handled_commands(currentPeer, &sentUnreliableCommands, &droppedCommands);
 
-					if (sentLength < 0) {
-						host->sendScanNeeded = 1;
+				if (sentLength < 0) {
+					host->sendScanNeeded = 1;
 
-						return -1;
-					}
+					return -1;
 				}
 
 				if (currentPeer->continueSending)
