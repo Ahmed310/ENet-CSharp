@@ -3656,9 +3656,9 @@ extern "C" {
 				if (sentLength < 0 && host->groupLimit > 1 && !enet_socket_is_broken())
 					sentLength = 0;
 
-				enet_protocol_free_handled_commands(currentPeer, &sentUnreliableCommands, &droppedCommands);
-
 				if (sentLength < 0) {
+					enet_protocol_free_handled_commands(currentPeer, &sentUnreliableCommands, &droppedCommands);
+
 					host->sendScanNeeded = 1;
 
 					return -1;
