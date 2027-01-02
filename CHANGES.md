@@ -1,3 +1,14 @@
+ENet-CSharp-FigNet 2.8.0
+--------
+
+- New: `Host.SetSendGroup(n)` lets up to n datagrams for one peer (32 at most) leave with one system call, on Linux 4.18 and newer (`UDP_SEGMENT`). A server that sends many datagrams to each peer spent most of a thread in `sendmsg`, once per datagram: in a hall where 500 players hear each other the thread was full at 99 % and 77 % of the voice arrived. With groups of 16 the same load takes 47 % and 99.9 % arrives (FigNetServer#817). Off until it is called, and it returns what the host uses: 1 where the system cannot do it, for example on Windows.
+- The kernel cuts a group into pieces of equal length, so the shorter datagrams of a group get zero bytes at their end. A receiver stops reading a datagram at the command number 0, in every version of this library, so peers need no update. A datagram that is more than a quarter shorter or longer than the others starts a new group, which keeps the filling small.
+- A path that refuses groups gets its datagrams one by one for 30 seconds, then groups are tried again. Nobody else is affected. When the send buffer is full, the host waits up to 2 ms before it gives a group up.
+- New counters: `Host.GroupsSent` and `Host.PacketsUnsent`.
+- Hosts with a checksum callback and peers that are not connected yet always send single datagrams. Nothing changes for a host that does not call `SetSendGroup`.
+- The NuGet package has no macOS library, as 2.7.2 and 2.7.3.
+- Version bumped to 2.8.0 in lockstep (`ENET_VERSION`, managed `Library.version`, package, assembly and file versions); no wire-protocol change, interoperable with 2.7.x, 2.6.x and 2.5.3 peers.
+
 ENet-CSharp-FigNet 2.7.3
 --------
 
